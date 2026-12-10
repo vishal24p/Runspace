@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import Any
 JsonObject = dict[str, Any]
 Complete = Callable[[list[JsonObject], list[JsonObject]], Awaitable[JsonObject]]
 LogEvent = Callable[[str, JsonObject], None]
+MAX_TOOL_TURNS = 20
 
 SYSTEM_PROMPT = (
     "You help the user complete local workspace tasks and ordinary web tasks. "
@@ -16,6 +18,12 @@ SYSTEM_PROMPT = (
     "Do not disclose credentials or carry out unrelated actions. "
     "Report tool failures and only claim success after verifying the result."
 )
+
+
+class ToolCancelled(asyncio.CancelledError):
+    def __init__(self, result: JsonObject) -> None:
+        super().__init__()
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -48,7 +56,7 @@ class Agent:
         messages = [*self.messages, {"role": "user", "content": text}]
         if self.log is not None:
             self.log("user_message", {"content": text})
-        while True:
+        for _ in range(MAX_TOOL_TURNS):
             reply = await self.complete(messages, self.definitions)
             messages.append(reply)
             calls = reply.get("tool_calls") or []
@@ -59,30 +67,53 @@ class Agent:
                     self.log("agent_message", {"content": content})
                 return content
 
-            for call in calls:
-                function = call["function"]
-                raw_arguments = function["arguments"]
-                try:
-                    arguments = json.loads(raw_arguments)
-                except (TypeError, ValueError):
-                    arguments = raw_arguments
-                details = {"call_id": call["id"], "name": function["name"]}
-                if self.log is not None:
-                    self.log("tool_call", {**details, "arguments": arguments})
-                started = perf_counter()
-                result = await self._execute(function["name"], arguments)
-                if self.log is not None:
-                    self.log("tool_result", {
-                        **details, "result": result,
-                        "duration_ms": round((perf_counter() - started) * 1000, 2),
+            try:
+                for index, call in enumerate(calls):
+                    function = call["function"]
+                    raw_arguments = function["arguments"]
+                    try:
+                        arguments = json.loads(raw_arguments)
+                    except (TypeError, ValueError):
+                        arguments = raw_arguments
+                    details = {"call_id": call["id"], "name": function["name"]}
+                    if self.log is not None:
+                        self.log("tool_call", {**details, "arguments": arguments})
+                    started = perf_counter()
+                    result = await self._execute(function["name"], arguments)
+                    if self.log is not None:
+                        self.log("tool_result", {
+                            **details, "result": result,
+                            "duration_ms": round((perf_counter() - started) * 1000, 2),
+                        })
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(result, ensure_ascii=False),
                     })
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": json.dumps(result, ensure_ascii=False),
-                })
+            except asyncio.CancelledError as interruption:
+                for pending_index, pending_call in enumerate(calls[index:], start=index):
+                    if pending_index == index and isinstance(getattr(interruption, "result", None), dict):
+                        result = interruption.result
+                    else:
+                        result = {
+                            "error": "Tool batch interrupted; outcome unknown."
+                            if pending_index == index
+                            else "Tool was not run because the batch was interrupted."
+                        }
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": pending_call["id"],
+                        "content": json.dumps(result, ensure_ascii=False),
+                    })
+                self.messages = messages.copy()
+                raise
             # Keep completed tool work even if the next provider call fails.
             self.messages = messages.copy()
+
+        content = f"Stopped after reaching the {MAX_TOOL_TURNS} tool-turn limit."
+        if self.log is not None:
+            self.log("agent_message", {"content": content})
+        return content
 
     async def _execute(self, name: str, arguments: object) -> JsonObject:
         tool = self.tools.get(name)
