@@ -14,6 +14,10 @@ uv run --locked --env-file .env python -m agent.cli
 
 Type a task, for example: “Open https://example.com and save the page title to title.txt.” Type `/exit` to end the chat. Start another chat with the same `uv run` command; chat history starts fresh.
 
+## Long commands
+
+Terminal commands return when they finish. If a command is still running after 30 seconds, the agent receives its command ID and current output. It can inspect progress with `status`, wait 1–300 seconds with `wait`, or stop the command with `stop`. Stop sends `SIGTERM`, waits up to five seconds, then sends `SIGKILL` and confirms the command and its descendants exited. Each user message is limited to 20 tool-call rounds.
+
 ## Chat logs
 
 Each chat writes a JSON Lines file in `logs/` on Windows. It records your messages, visible agent replies, and tool calls with their IDs, arguments, results, errors, timestamps, and duration. Terminal results include stdout, stderr, and exit code as returned by the tool. Browser captures stay in Docker and appear as paths in the log.
